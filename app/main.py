@@ -15,14 +15,19 @@ from .models import (
     MergeRequest,
     PublishRequest,
     SegmentInfo,
+    SwapInfo,
+    SwapRequest,
+    TileCoord,
     TileResponse,
     UnpublishRequest,
 )
 from .store import (
     ConflictError,
+    CoverageGapError,
     Merge,
     NotFoundError,
     Segment,
+    Swap,
     TileStore,
     ValidationError,
 )
@@ -61,6 +66,31 @@ def _merge_info(m: Merge) -> MergeInfo:
     )
 
 
+def _coord_model(c: tuple[int, int, int]) -> TileCoord:
+    return TileCoord(z=c[0], x=c[1], y=c[2])
+
+
+def _swap_info(s: Swap) -> SwapInfo:
+    return SwapInfo(
+        id=s.id,
+        state=s.state,
+        region=_coord_model(s.region),
+        min_zoom=s.min_zoom,
+        publishes=len(s.publish),
+        unpublishes=len(s.unpublish),
+        precheck_covered=s.precheck_covered,
+        precheck_uncovered=(
+            _coord_model(s.precheck_gap) if s.precheck_gap is not None else None
+        ),
+        last_uncovered=(
+            _coord_model(s.last_gap) if s.last_gap is not None else None
+        ),
+        segment_id=s.segment_id,
+        created_at=s.created_at,
+        committed_at=s.committed_at,
+    )
+
+
 def create_app(data_dir: str | Path) -> FastAPI:
     store = TileStore(data_dir)
     app = FastAPI(
@@ -69,7 +99,9 @@ def create_app(data_dir: str | Path) -> FastAPI:
         description=(
             "Append-only on-disk index of map tile summaries, keyed by z/x/y. "
             "Each publish/unpublish batch appends a segment; adjacent segments "
-            "can be merged two-phase (prepare, optionally paused, then commit)."
+            "can be merged two-phase (prepare, optionally paused, then commit). "
+            "Swaps commit a batch only when a key region stays fully covered "
+            "by in-use tiles at a minimum zoom."
         ),
     )
     app.state.store = store
@@ -85,6 +117,18 @@ def create_app(data_dir: str | Path) -> FastAPI:
     @app.exception_handler(ValidationError)
     async def _invalid(_: Request, exc: ValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(CoverageGapError)
+    async def _coverage_gap(_: Request, exc: CoverageGapError) -> JSONResponse:
+        z, x, y = exc.coord
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "swap_id": exc.swap_id,
+                "uncovered": {"z": z, "x": x, "y": y},
+            },
+        )
 
     @app.get("/health")
     def health() -> dict:
@@ -161,6 +205,40 @@ def create_app(data_dir: str | Path) -> FastAPI:
     @app.post("/merges/{merge_id}/commit", response_model=MergeInfo)
     def commit_merge(merge_id: str) -> MergeInfo:
         return _merge_info(store.commit_merge(merge_id))
+
+    @app.post("/swaps", status_code=201, response_model=SwapInfo)
+    def create_swap(req: SwapRequest) -> SwapInfo:
+        """Coverage-gated tile swap for a key region.
+
+        The batch (publish + unpublish) is committed as one segment only if,
+        after applying it, every z=30 cell under ``region`` is covered by
+        in-use tiles at zoom >= min_zoom (stitched across levels).  On a gap
+        the batch is not applied and the response is 409 with one uncovered
+        z=30 coordinate.  With commit=false the swap stays PREPARED and is
+        finished via POST /swaps/{id}/commit; normal publish/unpublish keep
+        working meanwhile, and coverage is judged on the live tiles at
+        commit time plus this batch.
+        """
+        region = (req.region.z, req.region.x, req.region.y)
+        publish = [t.model_dump() for t in req.publish]
+        unpublish = [(t.z, t.x, t.y) for t in req.unpublish]
+        if req.commit:
+            swap = store.swap(region, req.min_zoom, publish, unpublish)
+        else:
+            swap = store.create_swap(region, req.min_zoom, publish, unpublish)
+        return _swap_info(swap)
+
+    @app.get("/swaps", response_model=list[SwapInfo])
+    def list_swaps() -> list[SwapInfo]:
+        return [_swap_info(s) for s in store.list_swaps()]
+
+    @app.get("/swaps/{swap_id}", response_model=SwapInfo)
+    def get_swap(swap_id: str) -> SwapInfo:
+        return _swap_info(store.get_swap(swap_id))
+
+    @app.post("/swaps/{swap_id}/commit", response_model=SwapInfo)
+    def commit_swap(swap_id: str) -> SwapInfo:
+        return _swap_info(store.commit_swap(swap_id))
 
     return app
 

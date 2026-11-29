@@ -27,6 +27,22 @@ Tombstone rule: inside the merged range, if the last record for a coordinate
 is an unpublish, the tombstone is kept only when an earlier (older, unmerged)
 live segment still contains that coordinate -- otherwise it would shadow
 nothing and is dropped.
+
+Swaps (coverage-gated batch commits) are two-phase:
+
+* ``create_swap`` registers a batch (region tile + minimum usable zoom +
+  tiles to publish + coordinates to unpublish) and runs an advisory
+  precheck.  Nothing is applied; normal publish/unpublish/merges continue.
+* ``commit_swap`` re-evaluates coverage against the live tiles *at commit
+  time* plus the batch.  Only when the region is fully covered by in-use
+  tiles at zoom >= min_zoom (stitched across zoom levels) is the whole
+  batch appended as one segment; otherwise a CoverageGapError carries one
+  uncovered z=30 coordinate and nothing is applied.
+
+The coverage check descends the region quadtree and prunes any node already
+contained in an in-use tile, so the region is never expanded into z=30
+cells.  Merges only rewrite segment layout and preserve the resolved view,
+so they never change a swap's coverage conclusion.
 """
 
 from __future__ import annotations
@@ -53,6 +69,11 @@ MERGE_PREPARED = "PREPARED"
 MERGE_COMMITTED = "COMMITTED"
 MERGE_FAILED = "FAILED"
 
+SWAP_PREPARED = "PREPARED"
+SWAP_COMMITTED = "COMMITTED"
+
+MAX_ZOOM = 30
+
 Coord = tuple[int, int, int]
 
 
@@ -70,6 +91,19 @@ class ConflictError(StoreError):
 
 class ValidationError(StoreError):
     """Invalid request parameters."""
+
+
+class CoverageGapError(StoreError):
+    """A swap commit found an uncovered z=30 cell; the batch was not applied."""
+
+    def __init__(self, swap_id: str, coord: Coord):
+        self.swap_id = swap_id
+        self.coord = coord
+        z, x, y = coord
+        super().__init__(
+            f"swap {swap_id!r} rejected: region not fully covered at the "
+            f"required zoom; z=30 cell {z}/{x}/{y} is uncovered"
+        )
 
 
 def _utcnow() -> str:
@@ -111,6 +145,65 @@ class Merge:
     committed_at: str | None = None
 
 
+@dataclass
+class Swap:
+    id: str
+    region: Coord  # tile whose subtree must stay covered
+    min_zoom: int  # only in-use tiles at zoom >= min_zoom count as coverage
+    publish: list[dict[str, Any]]  # tile dicts (z/x/y/summary) to publish
+    unpublish: list[Coord]  # coordinates to unpublish
+    state: str  # SWAP_PREPARED | SWAP_COMMITTED
+    created_at: str
+    precheck_covered: bool  # advisory check at registration time
+    precheck_gap: Coord | None  # first uncovered z=30 cell at registration
+    segment_id: int | None = None  # batch segment appended on commit
+    last_gap: Coord | None = None  # gap from the most recent evaluation
+    committed_at: str | None = None
+
+
+def find_coverage_gap(
+    region: Coord,
+    min_zoom: int,
+    by_zoom: dict[int, set[tuple[int, int]]],
+) -> Coord | None:
+    """First uncovered z=30 cell under ``region``, or None if fully covered.
+
+    ``by_zoom`` maps zoom level -> {(x, y)} of in-use tiles; only levels
+    >= min_zoom are consulted.  The region quadtree is descended depth-first
+    and any node already contained in an in-use tile is pruned, so covered
+    parts of the region are never expanded towards z=30.  A gap is reported
+    as soon as the descent reaches an uncovered z=30 cell.
+    """
+
+    zooms = sorted(by_zoom)  # ascending; all >= min_zoom by construction
+
+    def covered(z: int, x: int, y: int) -> bool:
+        # An in-use tile contains (z, x, y) iff it sits on its ancestor path.
+        for zz in zooms:
+            if zz > z:
+                break
+            shift = z - zz
+            if (x >> shift, y >> shift) in by_zoom[zz]:
+                return True
+        return False
+
+    def visit(z: int, x: int, y: int) -> Coord | None:
+        if covered(z, x, y):
+            return None
+        if z == MAX_ZOOM:
+            return (z, x, y)
+        z2, x2, y2 = z + 1, x * 2, y * 2
+        return (
+            visit(z2, x2, y2)
+            or visit(z2, x2 + 1, y2)
+            or visit(z2, x2, y2 + 1)
+            or visit(z2, x2 + 1, y2 + 1)
+        )
+
+    rz, rx, ry = region
+    return visit(rz, rx, ry)
+
+
 class TileStore:
     """Single-writer store.  All public methods are guarded by one lock."""
 
@@ -121,6 +214,7 @@ class TileStore:
         self._lock = RLock()
         self._segments: list[Segment] = []  # priority order: oldest .. newest
         self._merges: dict[str, Merge] = {}
+        self._swaps: dict[str, Swap] = {}
         self._next_segment_id = 1
         self.segments_dir.mkdir(parents=True, exist_ok=True)
         self._load()
@@ -154,6 +248,17 @@ class TileStore:
             if merge is None:
                 raise NotFoundError(f"merge {merge_id!r} not found")
             return merge
+
+    def list_swaps(self) -> list[Swap]:
+        with self._lock:
+            return sorted(self._swaps.values(), key=lambda s: s.created_at)
+
+    def get_swap(self, swap_id: str) -> Swap:
+        with self._lock:
+            swap = self._swaps.get(swap_id)
+            if swap is None:
+                raise NotFoundError(f"swap {swap_id!r} not found")
+            return swap
 
     # ------------------------------------------------------------------
     # batch appends
@@ -382,6 +487,161 @@ class TileStore:
                 "first_segment_id must refer to an older segment than last_segment_id"
             )
         return i, j
+
+    # ------------------------------------------------------------------
+    # swaps (coverage-gated batch commits)
+    # ------------------------------------------------------------------
+
+    def create_swap(
+        self,
+        region: Coord,
+        min_zoom: int,
+        publish: Iterable[dict[str, Any]],
+        unpublish: Iterable[Coord],
+    ) -> Swap:
+        """Register a swap batch and run an advisory coverage precheck.
+
+        Nothing is applied yet; the batch takes effect only in
+        ``commit_swap``.  Normal publish/unpublish/merges keep working while
+        the swap sits PREPARED.
+        """
+        publish = [dict(t) for t in publish]
+        unpublish = [tuple(c) for c in unpublish]
+        self._validate_swap(region, min_zoom, publish, unpublish)
+        with self._lock:
+            swap = Swap(
+                id=uuid.uuid4().hex[:12],
+                region=region,
+                min_zoom=min_zoom,
+                publish=publish,
+                unpublish=unpublish,
+                state=SWAP_PREPARED,
+                created_at=_utcnow(),
+                precheck_covered=False,
+                precheck_gap=None,
+            )
+            gap = self._coverage_gap_after_batch(swap)
+            swap.precheck_gap = gap
+            swap.precheck_covered = gap is None
+            swap.last_gap = gap
+            self._swaps[swap.id] = swap
+            log.info(
+                "swap %s prepared: region=%d/%d/%d min_zoom=%d "
+                "(%d publishes, %d unpublishes), precheck %s",
+                swap.id,
+                *region,
+                min_zoom,
+                len(swap.publish),
+                len(swap.unpublish),
+                "covered" if swap.precheck_covered else f"gap at {gap}",
+            )
+            return swap
+
+    def commit_swap(self, swap_id: str) -> Swap:
+        """Commit a PREPARED swap iff the region stays fully covered.
+
+        Coverage is evaluated against the live tiles *at commit time* plus
+        this swap's batch.  On full coverage the whole batch is appended as
+        one segment (atomic with the check); on a gap nothing is applied and
+        a CoverageGapError reports one uncovered z=30 coordinate.  The swap
+        stays PREPARED so it can be retried after the gap is filled.
+        """
+        with self._lock:
+            swap = self.get_swap(swap_id)
+            if swap.state == SWAP_COMMITTED:
+                return swap  # idempotent
+            gap = self._coverage_gap_after_batch(swap)
+            if gap is not None:
+                swap.last_gap = gap
+                log.warning(
+                    "swap %s rejected: uncovered z=30 cell %d/%d/%d",
+                    swap.id,
+                    *gap,
+                )
+                raise CoverageGapError(swap.id, gap)
+            records = self._swap_records(swap)
+            if records:
+                seg = self._append_segment(records, KIND_BATCH, None, _utcnow())
+                swap.segment_id = seg.id
+            swap.state = SWAP_COMMITTED
+            swap.committed_at = _utcnow()
+            swap.last_gap = None
+            log.info(
+                "swap %s committed as segment %s (%d records)",
+                swap.id,
+                swap.segment_id,
+                len(records),
+            )
+            return swap
+
+    def swap(
+        self,
+        region: Coord,
+        min_zoom: int,
+        publish: Iterable[dict[str, Any]],
+        unpublish: Iterable[Coord],
+    ) -> Swap:
+        """One-shot swap: register and immediately commit."""
+        prepared = self.create_swap(region, min_zoom, publish, unpublish)
+        return self.commit_swap(prepared.id)
+
+    @staticmethod
+    def _validate_swap(
+        region: Coord,
+        min_zoom: int,
+        publish: Iterable[dict[str, Any]],
+        unpublish: Iterable[Coord],
+    ) -> None:
+        rz, rx, ry = region
+        if not (0 <= rz <= MAX_ZOOM and 0 <= rx < (1 << rz) and 0 <= ry < (1 << rz)):
+            raise ValidationError(f"invalid region tile: {region}")
+        if not 0 <= min_zoom <= MAX_ZOOM:
+            raise ValidationError(f"min_zoom must be within [0, {MAX_ZOOM}]")
+        puts = {(t["z"], t["x"], t["y"]) for t in publish}
+        dels = set(unpublish)
+        both = puts & dels
+        if both:
+            raise ValidationError(
+                f"coordinates in both publish and unpublish: {sorted(both)}"
+            )
+
+    @staticmethod
+    def _swap_records(swap: Swap) -> dict[Coord, dict[str, Any]]:
+        ts = _utcnow()
+        records: dict[Coord, dict[str, Any]] = {}
+        for z, x, y in swap.unpublish:
+            records[(z, x, y)] = {"z": z, "x": x, "y": y, "op": OP_DEL, "ts": ts}
+        for t in swap.publish:
+            rec = {
+                "z": t["z"],
+                "x": t["x"],
+                "y": t["y"],
+                "op": OP_PUT,
+                "summary": t.get("summary", {}),
+                "ts": ts,
+            }
+            records[(rec["z"], rec["x"], rec["y"])] = rec
+        return records
+
+    def _coverage_gap_after_batch(self, swap: Swap) -> Coord | None:
+        """First uncovered z=30 cell in the region, or None if fully covered.
+
+        The view under evaluation is the resolved live index with this
+        swap's whole batch applied on top.
+        """
+        view: dict[Coord, str] = {}
+        for seg in self._segments:
+            for coord, rec in seg.records.items():
+                view[coord] = rec["op"]
+        for coord in swap.unpublish:
+            view[coord] = OP_DEL
+        for t in swap.publish:
+            view[(t["z"], t["x"], t["y"])] = OP_PUT
+        by_zoom: dict[int, set[tuple[int, int]]] = {}
+        for (z, x, y), op in view.items():
+            if op == OP_PUT and z >= swap.min_zoom:
+                by_zoom.setdefault(z, set()).add((x, y))
+        return find_coverage_gap(swap.region, swap.min_zoom, by_zoom)
 
     # ------------------------------------------------------------------
     # persistence

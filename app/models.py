@@ -50,6 +50,33 @@ class MergeRequest(BaseModel):
     pause_before_swap: bool = False
 
 
+class SwapRequest(BaseModel):
+    # Tile whose whole subtree must stay covered at zoom >= min_zoom.
+    region: TileCoord
+    # Only in-use tiles at zoom >= min_zoom count as coverage; they may be
+    # stitched together across zoom levels.
+    min_zoom: int = Field(ge=0, le=MAX_ZOOM)
+    # Batch to publish / unpublish atomically when coverage is complete.
+    publish: list[TilePut] = Field(default_factory=list)
+    unpublish: list[TileCoord] = Field(default_factory=list)
+    # When false, the swap is only registered (advisory precheck included)
+    # and must be finished with POST /swaps/{id}/commit; normal publish and
+    # unpublish keep working meanwhile, and the commit-time live tiles plus
+    # this batch decide coverage.
+    commit: bool = True
+
+    @model_validator(mode="after")
+    def _check_disjoint(self) -> "SwapRequest":
+        puts = {(t.z, t.x, t.y) for t in self.publish}
+        dels = {(t.z, t.x, t.y) for t in self.unpublish}
+        both = puts & dels
+        if both:
+            raise ValueError(
+                f"coordinates in both publish and unpublish: {sorted(both)}"
+            )
+        return self
+
+
 class BatchResponse(BaseModel):
     segment_id: int
     segment_file: str
@@ -89,5 +116,23 @@ class MergeInfo(BaseModel):
     tombstones_kept: int
     tombstones_dropped: int
     error: str | None
+    created_at: str
+    committed_at: str | None
+
+
+class SwapInfo(BaseModel):
+    id: str
+    state: str  # PREPARED | COMMITTED
+    region: TileCoord
+    min_zoom: int
+    publishes: int
+    unpublishes: int
+    # Advisory check at registration time (the commit-time check is
+    # authoritative).
+    precheck_covered: bool
+    precheck_uncovered: TileCoord | None  # first uncovered z=30 cell, if any
+    # Gap reported by the most recent evaluation (registration or commit).
+    last_uncovered: TileCoord | None
+    segment_id: int | None  # batch segment appended on commit
     created_at: str
     committed_at: str | None
